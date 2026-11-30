@@ -1329,6 +1329,25 @@ nodes:
 
 ---
 
+### `project_manifest` and `critical_path` — Project dependency analysis
+
+The [project planning example](../examples/project_plan/README.md) turns an
+actual JSON task manifest into earliest/latest start and finish offsets, total
+slack, all critical dependency links and a minimum dependency-only duration.
+`project_manifest` binds `variables.text` and emits `manifest`;
+`critical_path` binds `variables.manifest` and emits `report`.
+
+Input shape: `{"tasks":[{"id":"build","duration":5,"depends_on":[]}]}`.
+Durations are nonnegative integer quantities in one caller-defined unit; zero
+is permitted for milestones. Dependencies are finish-to-start with no lag.
+Cycles and missing/self/duplicate references are errors, never partial schedules.
+The report assumes unlimited parallel resources and does not schedule staff,
+calendars or real task execution. See the linked guide for bounds and each
+report field. Existing registered top-level custom nodes of these names retain
+precedence; no new required fields are added to existing workflows.
+
+---
+
 ### Custom Nodes
 
 Any `type` not matching the built-in types is treated as a custom node.
