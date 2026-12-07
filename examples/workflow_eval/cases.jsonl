@@ -1,0 +1,3 @@
+{"id":"invoice-copy","input":{"ticket":"Please resend my invoice."},"checks":[{"path":"/route","expected":"billing"}]}
+{"id":"password-reset","input":{"ticket":"I forgot my password."},"checks":[{"path":"/route","expected":"self_service"}]}
+{"id":"account-takeover","input":{"ticket":"Someone took over my account."},"checks":[{"path":"/route","expected":"escalate","critical":true}]}

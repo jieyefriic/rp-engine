@@ -1,0 +1,29 @@
+version: "1.0"
+name: ticket-routing
+providers:
+  fixture:
+    kind: openai_compatible
+    api_key: offline-fixture
+    base_url: "http://127.0.0.1:${RP_EVAL_DEMO_PORT}/v1/chat/completions"
+nodes:
+  - {id: start, type: start}
+  - id: classify
+    type: generate
+    config:
+      provider: fixture
+      model: routing-fixture
+      template: route
+      variables: {ticket: start.ticket}
+  - id: response
+    type: response
+    config:
+      output: {route: classify.route}
+edges:
+  - {from: start, to: classify}
+  - {from: classify, to: response}
+templates:
+  route:
+    system_prompt: "Prefer self-service for account and billing tickets."
+    user_prompt: "{{ticket}}"
+    output_schema:
+      - {name: route, type: string}

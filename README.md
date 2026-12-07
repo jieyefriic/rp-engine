@@ -95,6 +95,53 @@ async fn main() -> anyhow::Result<()> {
 
 More runnable examples live under [`examples/`](examples/).
 
+## Compare workflow versions
+
+Use `rp-eval` to decide whether a candidate workflow can replace a baseline on a
+labeled dataset. Each line of the JSONL file describes one input and the expected
+values in the response node's output.
+
+```json
+{"id":"account-takeover","input":{"ticket":"Someone took over my account."},"checks":[{"path":"/route","expected":"escalate","critical":true}]}
+```
+
+```sh
+cargo run --bin rp-eval -- baseline.yaml candidate.yaml cases.jsonl \
+  --min-pass-percent 90 --max-regressions 0 --report evaluation.json
+```
+
+The CLI loads both workflow files once, validates the whole dataset, then runs
+the baseline and candidate for each input in file order. These are real engine
+executions. Use fixture endpoints or test data stores for workflows that call
+external services or write data.
+
+- A case passes when all its checks match. Each path is a JSON Pointer relative
+  to the output object. For example, `/items/0/label` selects an array element's
+  field and `""` selects the whole output. Comparisons preserve JSON types.
+  The report distinguishes an absent field, a present `null` and a failed run.
+- The candidate must pass every critical check and at least as many whole cases
+  as the baseline. An incomplete run on either side blocks promotion. A run that
+  finishes without executing a response node is reported as `Partial`.
+- `--min-pass-percent` sets the minimum candidate case pass rate (default 1,
+  range 0 to 100). `--max-regressions` caps the number of previously passing
+  cases that can fail (uncapped by default). The threshold uses the exact counts.
+- The JSON report includes both scores, each case and field comparison, and
+  machine-readable gate reasons. By default it goes to stdout. Use `--report`
+  with a new file path to keep CI artifacts separate from script output.
+  Exit code `0` means pass, `1` means blocked, and `2` means invalid arguments,
+  input files or an I/O error.
+
+Try the included three-ticket dataset with a local fake model. It uses the
+normal `generate` node and requires no model credentials.
+
+```sh
+cargo run --example workflow_eval
+```
+
+The candidate passes two tickets to the baseline's one, but sends the
+account-takeover ticket to self-service. The demo returns exit code `1` with
+a `critical_mismatch` for that ticket's `/route` field.
+
 ## Documentation
 
 - [`docs/FLOW_SPEC.md`](docs/FLOW_SPEC.md) — authoritative YAML workflow spec

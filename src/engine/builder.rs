@@ -479,7 +479,6 @@ impl EngineBuilder {
     }
 }
 
-/// Load all workflow YAML files from a directory
 /// Replace ${VAR_NAME} patterns with environment variable values
 fn expand_env_vars(content: &str) -> String {
     let re = regex_lite::Regex::new(r"\$\{([a-zA-Z_][a-zA-Z0-9_]*)\}").unwrap();
@@ -491,6 +490,14 @@ fn expand_env_vars(content: &str) -> String {
             String::new()
         })
     }).to_string()
+}
+
+/// Read and validate a workflow file, using the same environment expansion as the directory loader.
+pub fn load_workflow_file(path: &std::path::Path) -> Result<PreparedWorkflow, EngineError> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| EngineError::InvalidWorkflow(format!("Failed to read workflow {}: {}", path.display(), e)))?;
+    PreparedWorkflow::from_yaml(&expand_env_vars(&content))
+        .map_err(|e| EngineError::InvalidWorkflow(format!("Failed to parse workflow {}: {}", path.display(), e)))
 }
 
 async fn load_workflows(dir: &PathBuf) -> Result<HashMap<String, PreparedWorkflow>, EngineError> {
@@ -529,28 +536,7 @@ async fn load_workflows(dir: &PathBuf) -> Result<HashMap<String, PreparedWorkflo
                 })?
                 .to_string();
 
-            let content = std::fs::read_to_string(&path)
-                .map_err(|e| {
-                    error!(workflow = %name, path = %path.display(), error = %e, "Failed to read workflow file");
-                    EngineError::InvalidWorkflow(format!("Failed to read workflow {} from {}: {}", name, path.display(), e))
-                })?;
-
-            // Expand environment variables in the content
-            let content = expand_env_vars(&content);
-
-            let workflow = PreparedWorkflow::from_yaml(&content)
-                .map_err(|e| {
-                    error!(
-                        workflow = %name,
-                        path = %path.display(),
-                        error = %e,
-                        "Failed to parse workflow YAML"
-                    );
-                    EngineError::InvalidWorkflow(format!(
-                        "Failed to parse workflow {} from {}: {}",
-                        name, path.display(), e
-                    ))
-                })?;
+            let workflow = load_workflow_file(&path)?;
 
             info!(workflow = %name, path = %path.display(), "Loaded workflow");
             workflows.insert(name, workflow);
