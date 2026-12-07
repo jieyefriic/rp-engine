@@ -378,6 +378,26 @@ impl Engine {
             Some(super::source_snapshot::redacted_yaml(yaml)?)
         };
 
+        let mut result = self.run_prepared_internal(&workflow, input, stream_handler).await?;
+        result.source_yaml = source_yaml;
+        Ok(result)
+    }
+
+    /// Execute an already parsed workflow with fresh state for this input.
+    pub async fn run_prepared(
+        &self,
+        workflow: &PreparedWorkflow,
+        input: Value,
+    ) -> Result<ExecutionResult, EngineError> {
+        self.run_prepared_internal(workflow, input, None).await
+    }
+
+    async fn run_prepared_internal(
+        &self,
+        workflow: &PreparedWorkflow,
+        input: Value,
+        stream_handler: Option<Arc<dyn super::StreamHandler>>,
+    ) -> Result<ExecutionResult, EngineError> {
         // Convert input to HashMap
         let input_map = match input {
             Value::Object(map) => {
@@ -429,10 +449,7 @@ impl Engine {
             config.providers.register(id, provider);
         }
 
-        let mut result = execute_workflow(&workflow, input_map, config, None).await?;
-
-        result.source_yaml = source_yaml;
-        Ok(result)
+        execute_workflow(workflow, input_map, config, None).await
     }
 
     /// Check if a workflow exists
