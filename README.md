@@ -93,7 +93,8 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-More runnable examples live under [`examples/`](examples/).
+More runnable examples live under [`examples/`](examples/), including
+[offline JSON Feed topic alerts](examples/feed_alerts/README.md).
 
 ## Documentation
 
