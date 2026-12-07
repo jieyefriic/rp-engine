@@ -1,0 +1,23 @@
+name: feed_alerts
+nodes:
+  - {id: start, type: start}
+  - id: parse
+    type: json_feed
+    config:
+      variables: {text: start.feed_json}
+  - id: evaluate
+    type: feed_alerts
+    config:
+      variables: {items: parse.items}
+      operation:
+        rules:
+          - {id: security, any: [security, vulnerability], exclude: [sponsored]}
+          - {id: releases, any: [release], exclude: []}
+  - id: response
+    type: response
+    config:
+      output: {report: evaluate.report}
+edges:
+  - {from: start, to: parse}
+  - {from: parse, to: evaluate}
+  - {from: evaluate, to: response}

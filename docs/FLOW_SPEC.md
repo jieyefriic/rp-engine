@@ -1329,6 +1329,28 @@ nodes:
 
 ---
 
+### `json_feed` and `feed_alerts` — Offline topic alerts
+
+The [feed alert workflow](../examples/feed_alerts/README.md) turns a JSON Feed
+text export into a deterministic report with source IDs, URLs and matching
+evidence. `json_feed` consumes `variables.text`, emitting normalized `items`.
+`feed_alerts` consumes `variables.items` with rules such as:
+
+```yaml
+operation:
+  rules:
+    - {id: security, any: [security, vulnerability], exclude: [sponsored]}
+```
+
+It emits `report`: item/matched/unmatched/alert counts, per-rule counts and
+ordered alerts. Any positive literal substring matches; any exclusion vetoes
+that rule. Matching is case-insensitive over title/full text. See the example
+guide for projection details, limits and evidence fields. This feature does
+not parse RSS/XML, convert HTML, fetch URLs or send notifications. Existing
+registered top-level custom nodes with these names retain precedence.
+
+---
+
 ### Custom Nodes
 
 Any `type` not matching the built-in types is treated as a custom node.
