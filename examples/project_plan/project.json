@@ -1,0 +1,8 @@
+{"tasks":[
+ {"id":"brief","duration":2},
+ {"id":"design","duration":3,"depends_on":["brief"]},
+ {"id":"build","duration":5,"depends_on":["design"]},
+ {"id":"copy","duration":4,"depends_on":["brief"]},
+ {"id":"review","duration":2,"depends_on":["build","copy"]},
+ {"id":"launch","duration":0,"depends_on":["review"]}
+]}

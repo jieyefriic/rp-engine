@@ -93,7 +93,8 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-More runnable examples live under [`examples/`](examples/).
+More runnable examples live under [`examples/`](examples/), including
+[offline project critical-path analysis](examples/project_plan/README.md).
 
 ## Compare workflow versions
 
