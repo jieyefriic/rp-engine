@@ -7,6 +7,7 @@ use tracing::{debug, info, error};
 
 use crate::error::EngineError;
 use crate::nodes::{CustomNode, NodeRegistry, WorkflowNode};
+use crate::nodes::field_evidence::{ExtractLabeledFields, VerifyFieldEvidence, ReconcileFieldEvidence};
 use crate::providers::{
     create_registry_with_keys,
     EmbeddingRegistry,
@@ -363,8 +364,11 @@ impl EngineBuilder {
         // Build node registry
         let mut node_registry = NodeRegistry::new();
 
-        // Register built-in workflow node for sub-workflow execution
+        // Register defaults before application-provided overrides.
         node_registry.register(Arc::new(WorkflowNode::new()));
+        node_registry.register(Arc::new(ExtractLabeledFields));
+        node_registry.register(Arc::new(VerifyFieldEvidence));
+        node_registry.register(Arc::new(ReconcileFieldEvidence));
 
         // Register user-provided custom nodes
         for node in self.custom_nodes {

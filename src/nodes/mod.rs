@@ -3,6 +3,7 @@
 mod start;
 mod response;
 mod checkpoint;
+pub(crate) mod field_evidence;
 mod generate;
 mod data_connector;
 mod supervisor;

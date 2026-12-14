@@ -1,0 +1,12 @@
+{
+  "entities": ["SEAL-42"],
+  "fields": [
+    {"id": "lead_time", "labels": ["交期", "交货周期"]},
+    {"id": "pack_size", "labels": ["包装", "装箱数量"]},
+    {"id": "valid_until", "labels": ["有效期至"]},
+    {"id": "warranty", "labels": ["质保"]}
+  ],
+  "proposals": [
+    {"entity":"SEAL-42","field":"warranty","value":"36 个月","document_id":"ridge-quote.txt","quote":"质保：36 个月"}
+  ]
+}

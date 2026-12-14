@@ -27,6 +27,10 @@ riceprompt-engine = "0.1"
   `supervisor` (multi-agent routing), `subgraph`, `data_connector`,
   `skill_set` (progressive-disclosure knowledge bundles), `mcp` /
   `mcp_tools` (Model Context Protocol).
+- **Source-backed document fields** — extract labeled values, verify literal
+  quotes against source files, and compare conflicting values by entity and
+  field. Run the offline quotation example with `cargo run --example quote_evidence`.
+  [Workflow YAML](examples/quote_evidence/workflow.yaml)
 - **Built-in data connectors** — PostgreSQL, MySQL, MongoDB, Redis, Qdrant,
   S3-compatible object storage, REST APIs.
 - **Harness layer** — workflow-level instructions (CLAUDE.md-style) injected
