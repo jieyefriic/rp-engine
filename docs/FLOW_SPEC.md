@@ -1016,6 +1016,80 @@ Executes another workflow as a child.
 
 ---
 
+### Document field extraction and evidence review
+
+These three built-in YAML nodes use standard `config.variables` bindings.
+Pass the same original document strings to extraction and verification. Each
+document has a unique, nonempty `id` and UTF-8 `text`. The example uses the
+source filenames as IDs. All three nodes run locally.
+
+#### `extract_labeled_fields`
+
+Supply `documents`, an `entity_label` such as `物料`, and an ordered `fields`
+array such as `[{"id":"lead_time","labels":["交期","交货周期"]}]`. An entity
+heading starts a section. Each following single-line label/value pair produces
+one candidate for that entity. Both ASCII and full-width colons are supported.
+Labels match case-sensitively after trimming. Field IDs and labels must be
+unique, and field labels must differ from the entity label. A new heading or
+document ends the previous section. Blank headings clear the active entity.
+Unlabeled prose and empty field values produce no candidates.
+
+Outputs are `entities` in discovery order and `candidates`. Each candidate has
+`entity`, `field`, `value`, `document_id`, the original `quote` line and its
+zero-based `start_byte`. The quote preserves indentation and excludes the line
+terminator. Supported line endings are LF and CRLF.
+
+#### `verify_field_evidence`
+
+Bind `documents` and `candidates`. The optional `additional_candidates` array can
+carry proposals from a model or another parser. A proposal uses the same shape
+as an extracted candidate, with an optional byte offset. For free-form documents,
+a `generate` node can supply the entire candidate array directly.
+
+For each candidate the node looks up its named document and checks the exact
+quote against the original bytes. With `start_byte`, the quote must match there.
+Without an offset, exactly one occurrence must exist. The nonempty value must
+occur literally inside the quote. Fragments inside ASCII identifiers or signed
+and decimal numbers are rejected (for example, `4 天` inside `14 天`). These
+checks establish textual provenance.
+Interpreting negation, assigning the right material or field in free-form prose,
+normalizing units and validating supplier assertions require separate rules or
+human judgment.
+
+Output `evidence` preserves candidate order. A `verified` record includes
+`span.start_byte` (inclusive), `span.end_byte` (exclusive), and one-based
+inclusive `start_line` and `end_line`. An `unverified` record preserves the
+claim and a reason: `unknown_document`, `empty_quote`, `offset_mismatch`,
+`quote_not_found`, `ambiguous_quote` or `value_not_in_quote`. Malformed binding
+shapes and duplicate source IDs are execution errors.
+
+#### `reconcile_field_evidence`
+
+Bind the requested `entities` (unique strings), `fields` (each with a unique
+`id`) and the verifier's `evidence` output. Supply an explicit entity list to
+include materials absent from every document, or bind `extract.entities` for
+discovered materials. Use `verify_field_evidence` upstream for external proposals.
+
+`results` contains one row per requested entity and field in request order.
+`values` maps each distinct, exact value string to all its verified records.
+`unverified` retains rejected claims separately. `review` lists affected keys
+and reasons. Out-of-scope claims appear in `review` as `unexpected_target`
+with their evidence.
+
+| Row status | Meaning |
+| --- | --- |
+| `verified` | One distinct value with located evidence and no rejected claims |
+| `conflict` | Multiple distinct values with located evidence |
+| `missing` | No candidates for the requested entity and field |
+| `unverified` | All candidates failed source verification |
+| `needs_review` | One value has located evidence and other claims failed verification |
+
+Run the complete supplier quotation workflow with `cargo run --example quote_evidence`.
+The sample includes two conflicting delivery times, two sources for a common
+pack size, a missing expiry date and an invented warranty quotation. [Example YAML](../examples/quote_evidence/workflow.yaml)
+
+---
+
 ### `transform` — Rhai Script Computation
 
 Runs a Rhai script file for pure computation (no I/O). Scripts are loaded from

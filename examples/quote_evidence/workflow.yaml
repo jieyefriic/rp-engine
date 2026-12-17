@@ -1,0 +1,36 @@
+version: "1.0"
+name: compare-quotation-evidence
+nodes:
+  - {id: start, type: start}
+  - id: extract
+    type: extract_labeled_fields
+    config:
+      variables:
+        documents: start.documents
+        fields: start.fields
+        entity_label: "物料"
+  - id: verify
+    type: verify_field_evidence
+    config:
+      variables:
+        documents: start.documents
+        candidates: extract.candidates
+        additional_candidates: {from: start.proposals, default: []}
+  - id: group
+    type: reconcile_field_evidence
+    config:
+      variables:
+        entities: start.entities
+        fields: start.fields
+        evidence: verify.evidence
+  - id: response
+    type: response
+    config:
+      output:
+        results: group.results
+        review: group.review
+edges:
+  - {from: start, to: extract}
+  - {from: extract, to: verify}
+  - {from: verify, to: group}
+  - {from: group, to: response}
