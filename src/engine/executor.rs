@@ -1486,61 +1486,28 @@ fn evaluate_edges(
     let edges = graph.get_outgoing_edges(from_node);
     let mut next = Vec::new();
 
-    // If we have an exit_reason (from Supervisor), prioritize exit edge matching
+    // All nodes start pending. Returning the selected targets alone would
+    // leave every sibling eligible when the next readiness scan runs.
     if let Some(reason) = exit_reason {
-        // Collect exit edges
-        let exit_edges: Vec<_> = edges.iter()
-            .filter(|e| e.exit_reason.is_some())
-            .collect();
-
-        if !exit_edges.is_empty() {
-            // First, try exact match
-            let exact_matches: Vec<_> = exit_edges.iter()
-                .filter(|e| e.exit_reason == Some(reason))
-                .collect();
-
-            if !exact_matches.is_empty() {
-                for edge in exact_matches {
-                    let edge_max = edge.max_iterations.unwrap_or(config.max_iterations);
-                    let count = state.get_edge_count(&edge.from, &edge.to);
-                    if count < edge_max {
-                        tracing::debug!(
-                            from = %edge.from, to = %edge.to, exit_reason = ?reason,
-                            "Taking exit edge with exact match"
-                        );
-                        next.push(edge.to.clone());
-                        state.increment_edge_count(&edge.from, &edge.to);
-                    }
-                }
-                if !next.is_empty() {
-                    return Ok(next);
+        for candidate in [reason, ExitReason::Default] {
+            for edge in edges.iter().filter(|e| e.exit_reason == Some(candidate)) {
+                let limit = edge.max_iterations.unwrap_or(config.max_iterations);
+                if state.get_edge_count(&edge.from, &edge.to) < limit {
+                    next.push(edge.to.clone());
+                    state.increment_edge_count(&edge.from, &edge.to);
                 }
             }
-
-            // Fall back to Default exit reason
-            let default_matches: Vec<_> = exit_edges.iter()
-                .filter(|e| e.exit_reason == Some(ExitReason::Default))
-                .collect();
-
-            if !default_matches.is_empty() {
-                for edge in default_matches {
-                    let edge_max = edge.max_iterations.unwrap_or(config.max_iterations);
-                    let count = state.get_edge_count(&edge.from, &edge.to);
-                    if count < edge_max {
-                        tracing::debug!(
-                            from = %edge.from, to = %edge.to, actual_reason = ?reason,
-                            "Taking default exit edge"
-                        );
-                        next.push(edge.to.clone());
-                        state.increment_edge_count(&edge.from, &edge.to);
+            if !next.is_empty() {
+                // Dead edges are keyed by (from, to). Never suppress a
+                // matching target because a sibling points to it too.
+                for edge in &edges {
+                    if !next.contains(&edge.to) {
+                        state.mark_edge_dead(&edge.from, &edge.to);
                     }
                 }
-                if !next.is_empty() {
-                    return Ok(next);
-                }
+                return Ok(next);
             }
         }
-        // If no exit edges found, fall through to regular edge evaluation
     }
 
     // Regular edge evaluation (for non-Supervisor nodes or when no exit edges matched)
@@ -1569,8 +1536,9 @@ fn evaluate_edges(
     let mut pending_dead: Vec<(String, String)> = Vec::new();
 
     for edge in &edges {
-        // Skip exit edges in regular evaluation
+        // No exit route matched. Only regular siblings can activate a target.
         if edge.exit_reason.is_some() {
+            pending_dead.push((edge.from.clone(), edge.to.clone()));
             continue;
         }
 
@@ -1578,6 +1546,7 @@ fn evaluate_edges(
         if edge.on_error {
             // Only activate on_error edges when node actually failed
             if !node_has_error {
+                pending_dead.push((edge.from.clone(), edge.to.clone()));
                 continue;
             }
             // on_error edge is active — take it
@@ -1588,7 +1557,7 @@ fn evaluate_edges(
 
         // Normal edges: suppress if node failed AND on_error edges exist
         if node_has_error && has_on_error_edges {
-            state.mark_edge_dead(&edge.from, &edge.to);
+            pending_dead.push((edge.from.clone(), edge.to.clone()));
             continue;
         }
 

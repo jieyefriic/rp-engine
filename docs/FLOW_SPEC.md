@@ -3,6 +3,8 @@
 > This is the authoritative specification for writing workflow YAML files for rp-engine.
 > Both the engine and the IDE must conform to this spec.
 
+See the [node capability audit](NODE_CAPABILITIES.md) for composition limits and regression coverage.
+
 ## Top-Level Structure
 
 ```yaml
@@ -916,51 +918,81 @@ an error. Persisted checkpoint input is validated after merging the new input.
 
 ---
 
-### `supervisor` — Agent Planning Loop
+### `supervisor` — Plan once and run tool subgraphs
 
-Implements a plan-execute loop: LLM generates a todo list, engine executes tools, repeats.
+The planner runs once using the default template, `user_input`, the tool descriptions and
+an initial context. Map `variables.user_input` to a state path or supply `input.user_input`.
+The summary is generated from execution counts. The reserved `summarizer_template` field
+does not trigger a second model call.
 
 ```yaml
 - id: agent
   type: supervisor
   config:
-    provider: qwen                       # Required
-    model: qwen-plus                     # Required
-    template: planner_template           # Required. Must produce JSON todo list
-    tools:                               # Required. Available tools
-      - name: search_web
-        description: "Search the web for information"
-        ref: search_subgraph             # References a subgraph ID
-      - name: calculate
-        description: "Perform mathematical calculations"
-        ref: calc_subgraph
-    max_iterations: 10                   # Optional. Default: engine default
-    max_retry_per_tool: 3                # Optional. Default: 3
-    parallel: false                      # Optional. Execute tools in parallel
-    timeout: 300000                      # Optional. Milliseconds
-    max_result_length: 10000             # Optional. Characters
-    fail_on_tool_count: 5                # Optional. Failures before exit
-    summarizer_template: summary_tmpl    # Optional. Post-process results
+    provider: qwen
+    model: qwen-plus
+    template: planner_template
+    variables: {user_input: start.question}
+    tools:
+      - {name: search_web, description: "Search for sources", ref: search_subgraph}
+      - {name: calculate, description: "Calculate a value", ref: calc_subgraph}
+    max_iterations: 10                   # Scheduling rounds, default 10
+    max_retry_per_tool: 3                # Retries after a runner error, default 3
+    parallel: false                      # Serial by default
+    max_concurrency: 5                   # Parallel batch size, default 5, minimum 1
+    timeout: 300000                      # Milliseconds, includes planning and retries
+    max_result_length: 1000000           # Total characters in serialized action outputs
+    fail_on_tool_count: 1                # Optional early stop after this many failed actions
 ```
 
-**Exit edges** from supervisor use `exit_reason`:
+The planner may return a JSON array or an object with a `todos` array. For example, two
+independent actions can both be prerequisites of a third.
+
+```json
+{"todos":[
+  {"action_id":"a","action_called":"search_web","action_prerequest":"","action_detail":{"query":"first source"}},
+  {"action_id":"b","action_called":"search_web","action_detail":{"query":"second source"}},
+  {"action_id":"c","action_called":"calculate","action_prerequest":["a","b"],"action_detail":{"expression":"2+2"}}
+]}
+```
+
+- A prerequisite may be omitted, the empty string, one action ID or an array of IDs.
+  The existing spelling `action_prerequest` is preserved. All parents must succeed.
+  Dependencies constrain execution order only. Each subgraph receives its own `action_detail`
+  object. Parent outputs are not injected. The legacy `action_layer` label has no scheduling effect.
+- Invalid entries, duplicate or blank IDs, unknown tools or subgraphs, missing prerequisites
+  and cycles fail the node before any tool runs. Use node error handling for these errors.
+- In serial mode each round dispatches one ready action. In parallel mode a round takes
+  all currently ready actions in planner order, split into bounded concurrent batches.
+  Limits are checked after each batch, including the last. Already started siblings may finish.
+- A failed action blocks its descendants. Remaining independent work continues up to the
+  configured limits. Without a failure threshold, any failure yields `tool_failures` at completion.
+  An explicit threshold tolerates fewer failures if no descendants are blocked.
+  A returned partial subgraph or an explicit node error marker fails the action without
+  replaying the partial result. A runner error can retry the entire tool, so external
+  writes should be idempotent. Timeout cannot undo completed side effects.
+
+**Exit routing** selects matching `exit_reason` edges first, then `default`, then ordinary edges.
+Only the selected group activates targets. The other possible reasons are `timeout`,
+`max_iterations` and `max_result_length`.
 
 ```yaml
 edges:
-  - from: agent
-    to: success_handler
-    exit_reason: todo_empty
-  - from: agent
-    to: timeout_handler
-    exit_reason: timeout
-  - from: agent
-    to: fallback
-    exit_reason: default                 # Catches any exit reason
+  - {from: agent, to: success_handler, exit_reason: todo_empty}
+  - {from: agent, to: failure_handler, exit_reason: tool_failures}
+  - {from: agent, to: fallback, exit_reason: default}
 ```
 
-**Exit reasons**: `todo_empty`, `timeout`, `max_iterations`, `max_result_length`, `tool_failures`, `default`.
+**Inspect** the node's execution outputs.
 
-**Output**: `{node_id}.text` (accumulated results), `{node_id}.iterations` (loop count).
+- `agent.exit_reason` records the routing decision. `agent.task_result.actions` contains
+  attempted actions with IDs, status, retry counts, timing, usage and subgraph executions.
+- `agent.task_result.blocked` lists unattempted descendants of failed actions.
+  `stats.total` counts attempted actions. `stats.blocked` is separate. `stats.iterations` counts started rounds.
+- `agent.action_a`, `agent.action_b`, etc. follow dispatch order, independent of completion order.
+  Each contains the tool response, the last step if there is no response, or an error object
+  with `_error`, `_error_message` and `_tool`. Blocked actions have no short ID.
+- `agent._usage` aggregates reported planner and tool token usage.
 
 ---
 
@@ -1348,7 +1380,7 @@ Custom nodes receive the full `NodeConfig` and `ExecutionState`.
 
 ## Edges
 
-Edges define the execution graph. Nodes execute when all incoming edge sources have completed.
+In the main graph, a node with incoming edges needs at least one active edge and satisfied input bindings.
 
 ```yaml
 edges:
@@ -1361,7 +1393,7 @@ edges:
     to: search
     condition: "analyze.has_enough_info == true"
 
-  # Default edge (taken when no conditional edges match)
+  # Unconditional normal edge, suppressed on error when an error route exists
   - from: analyze
     to: ask_more
     is_default: true
@@ -1535,7 +1567,10 @@ File-based templates are referenced by filename (without extension).
 
 ## Subgraphs
 
-Subgraphs are mini-workflows used as tools by supervisor, iterator, and generate (tool calling) nodes.
+Subgraphs run in isolated state for supervisor, iterator and generate tools.
+Use straight-line dependencies and an explicit response for predictable results. The shared
+runner does not implement main-graph conditional or error routing, registered custom nodes
+(including `workflow`) or checkpoint pause and resume.
 
 ```yaml
 subgraphs:
@@ -1755,7 +1790,7 @@ templates:
         "outputs": { ... },        // user fields + engine `_*` meta
         "timestamp": 1776308363051
       }
-      // …one entry per execution; iterator/supervisor produce many
+      // One entry per node execution. Supervisor actions are nested in outputs.task_result.
     ]
   },
   "output": { ... },               // response node's outputs
@@ -1770,7 +1805,6 @@ templates:
                             "total_cost": 0.000027 } },
     "has_unknown_pricing": false
   },
-  "exit_reason": "...",            // supervisor only
   "checkpoint_state": { ... },     // when status = "Paused"
   "source_yaml": "version: '1.0'\nname: ...\n..."   // see below
 }
