@@ -1,24 +1,21 @@
-//! Supervisor node executor - dynamic task planning and execution
-//!
-//! The Supervisor node implements a planning loop:
-//! 1. Call the Planner LLM to generate todos
-//! 2. Execute each tool (subgraph) based on the plan
-//! 3. Collect results and update context
-//! 4. Repeat until exit condition is met
-//! 5. Return task_result and exit_reason
+//! Plan once, then run a validated dependency graph of tool subgraphs.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::time::{timeout_at, Instant as Deadline};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::schema::{YamlNode, ExitReason, Template, VariableBinding};
+use crate::schema::{ExitReason, NodeType, StringOrArray, Template, VariableBinding, YamlNode};
 use crate::state::ExecutionState;
 use crate::engine::ExecutionConfig;
 use crate::error::EngineError;
 use crate::providers::{ChatOptions, Message};
 use super::NodeExecutor;
+
+mod scheduler;
+use scheduler::ActionPlan;
 
 /// Action status in Supervisor execution
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,7 +81,7 @@ pub struct SubgraphNodeExecution {
 /// A single action execution record
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionExecution {
-    /// Short ID (e.g., "1a", "1b", "2a")
+    /// Short ID in dispatch order ("a", "b", ..., "aa")
     pub short_id: String,
     /// Action ID from Planner
     pub action_id: String,
@@ -117,8 +114,8 @@ pub struct ActionExecution {
 pub struct TodoItem {
     pub action_id: String,
     pub action_called: String,
-    #[serde(default)]
-    pub action_prerequest: String,
+    #[serde(default, deserialize_with = "parse_prerequisites")]
+    pub action_prerequest: Vec<String>,
     #[serde(default)]
     pub action_detail: Value,
     #[serde(default)]
@@ -129,11 +126,10 @@ pub struct TodoItem {
 /// Supervisor execution state
 pub struct SupervisorState {
     pub iteration: u32,
-    pub start_time: Instant,
     pub total_result_length: u64,
     pub tool_failure_count: u32,
     pub actions: Vec<ActionExecution>,
-    pub exit_reason: Option<ExitReason>,
+    pub blocked: Vec<String>,
     /// Token usage from Planner call (includes provider/model)
     pub planner_usage: LLMCallUsage,
     /// Planner execution time in milliseconds
@@ -146,11 +142,10 @@ impl SupervisorState {
     pub fn new() -> Self {
         Self {
             iteration: 0,
-            start_time: Instant::now(),
             total_result_length: 0,
             tool_failure_count: 0,
             actions: Vec::new(),
-            exit_reason: None,
+            blocked: Vec::new(),
             planner_usage: LLMCallUsage::default(),
             planner_timing_ms: 0,
             total_usage: SupervisorTokenUsage::default(),
@@ -168,6 +163,8 @@ pub struct TaskResult {
     pub planner_timing_ms: u64,
     /// All action executions
     pub actions: Vec<ActionExecution>,
+    /// Planner IDs skipped because a prerequisite failed. No action slot is consumed.
+    pub blocked: Vec<String>,
     /// Statistics including token usage
     pub stats: TaskStats,
 }
@@ -177,6 +174,7 @@ pub struct TaskStats {
     pub total: u32,
     pub success: u32,
     pub failed: u32,
+    pub blocked: u32,
     pub iterations: u32,
     /// Total token usage across Planner + all actions
     pub token_usage: SupervisorTokenUsage,
@@ -195,13 +193,10 @@ impl NodeExecutor for SupervisorExecutor {
     ) -> Result<HashMap<String, Value>, EngineError> {
         let node_config = &node.config;
 
-        // Get Supervisor configuration
-        let max_iterations = node_config.max_iterations.unwrap_or(10);
-        let max_retry_per_tool = node_config.max_retry_per_tool.unwrap_or(3);
-        let timeout_ms = node_config.timeout.unwrap_or(300_000); // 5 minutes default
-        let max_result_length = node_config.max_result_length.unwrap_or(1_000_000);
-        let fail_on_tool_count = node_config.fail_on_tool_count;
-        let parallel = node_config.parallel.unwrap_or(false);
+        let timeout = Duration::from_millis(node_config.timeout.unwrap_or(300_000));
+        let deadline = Deadline::now().checked_add(timeout).ok_or_else(||
+            EngineError::NodeExecutionFailed("Supervisor timeout is out of range".into())
+        )?;
 
         // Get provider and model
         let provider_id = node_config.provider.as_ref()
@@ -217,13 +212,13 @@ impl NodeExecutor for SupervisorExecutor {
         let template = config.templates.get(template_name)
             .ok_or_else(|| EngineError::TemplateNotFound(template_name.to_string()))?;
 
-        // Build tool lookup: tool_name -> (subgraph_ref, description)
-        let mut tool_lookup: HashMap<String, (String, Option<String>)> = HashMap::new();
-        for tool_ref in &node_config.tools {
-            tool_lookup.insert(
-                tool_ref.name.clone(),
-                (tool_ref.subgraph_ref.clone(), tool_ref.description.clone()),
-            );
+        let mut tool_lookup = HashMap::new();
+        for tool in &node_config.tools {
+            if tool_lookup.insert(tool.name.as_str(), tool.subgraph_ref.as_str()).is_some() {
+                return Err(EngineError::NodeExecutionFailed(format!(
+                    "Duplicate Supervisor tool name '{}'", tool.name
+                )));
+            }
         }
 
         // Build tools description for Planner prompt
@@ -235,166 +230,92 @@ impl NodeExecutor for SupervisorExecutor {
         // Resolve user_input variable from state
         let user_input = resolve_user_input(state, &node_config.variables);
 
-        // Step 1: Call Planner ONCE to generate all todos (with timing)
+        if Deadline::now() >= deadline {
+            return sup_state.into_outputs(ExitReason::Timeout);
+        }
         let planner_start = Instant::now();
-        let (todos, planner_usage) = call_planner(
+        let response = timeout_at(deadline, call_planner(
             config,
             provider_id,
             model_id,
             template,
             &user_input,
-            "No previous results.", // Initial context
+            "No previous results.",
             &tools_description,
-        ).await?;
-        let planner_timing_ms = planner_start.elapsed().as_millis() as u64;
-
-        // Store planner usage and timing
-        sup_state.planner_usage = planner_usage.clone();
-        sup_state.planner_timing_ms = planner_timing_ms;
+        )).await;
+        sup_state.planner_timing_ms = planner_start.elapsed().as_millis() as u64;
+        let Ok(response) = response else {
+            return sup_state.into_outputs(ExitReason::Timeout);
+        };
+        let (todos, planner_usage) = response?;
         sup_state.total_usage.add_from_llm_call(&planner_usage);
+        sup_state.planner_usage = planner_usage;
 
-        // Check if todos are empty (nothing to do)
-        if todos.is_empty() {
-            sup_state.exit_reason = Some(ExitReason::TodoEmpty);
-        } else {
-            // Step 2: Build execution plan based on dependencies
-            // For now, execute sequentially (TODO: respect action_prerequest for parallel execution)
-            let mut pending_todos: Vec<(usize, &TodoItem)> = todos.iter().enumerate().collect();
-            let mut completed_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-            // Step 3: Execute todos until all complete or exit condition
-            while !pending_todos.is_empty() {
-                sup_state.iteration += 1;
-
-                // Check exit conditions
-                if sup_state.iteration > max_iterations {
-                    sup_state.exit_reason = Some(ExitReason::MaxIterations);
-                    break;
-                }
-
-                if sup_state.start_time.elapsed().as_millis() as u64 > timeout_ms {
-                    sup_state.exit_reason = Some(ExitReason::Timeout);
-                    break;
-                }
-
-                if sup_state.total_result_length > max_result_length {
-                    sup_state.exit_reason = Some(ExitReason::MaxResultLength);
-                    break;
-                }
-
-                if let Some(threshold) = fail_on_tool_count {
-                    if sup_state.tool_failure_count >= threshold {
-                        sup_state.exit_reason = Some(ExitReason::ToolFailures);
-                        break;
-                    }
-                }
-
-                // Find todos ready to execute (dependencies satisfied)
-                let ready_todos: Vec<(usize, &TodoItem)> = pending_todos.iter()
-                    .filter(|(_, todo)| {
-                        // Check if prerequest is satisfied
-                        todo.action_prerequest.is_empty() ||
-                        completed_ids.contains(&todo.action_prerequest)
-                    })
-                    .cloned()
-                    .collect();
-
-                if ready_todos.is_empty() {
-                    // No todos ready but pending_todos not empty = dependency deadlock
-                    tracing::warn!("Dependency deadlock detected, executing remaining todos");
-                    // Force execute first pending
-                    if let Some((idx, todo)) = pending_todos.first().cloned() {
-                        let ready_todos = vec![(idx, todo)];
-                        execute_ready_todos(
-                            &ready_todos,
-                            &tool_lookup,
-                            config,
-                            &mut sup_state,
-                            &mut completed_ids,
-                            &mut pending_todos,
-                            max_retry_per_tool,
-                        ).await;
-                    }
-                } else {
-                    // Execute ready todos (parallel if enabled, otherwise sequential)
-                    if parallel && ready_todos.len() > 1 {
-                        // Execute all ready todos in parallel
-                        execute_ready_todos(
-                            &ready_todos,
-                            &tool_lookup,
-                            config,
-                            &mut sup_state,
-                            &mut completed_ids,
-                            &mut pending_todos,
-                            max_retry_per_tool,
-                        ).await;
-                    } else {
-                        // Execute one at a time
-                        if let Some((idx, todo)) = ready_todos.first().cloned() {
-                            execute_ready_todos(
-                                &[(idx, todo)],
-                                &tool_lookup,
-                                config,
-                                &mut sup_state,
-                                &mut completed_ids,
-                                &mut pending_todos,
-                                max_retry_per_tool,
-                            ).await;
-                        }
-                    }
-                }
-            }
-
-            // If we finished all todos normally
-            if pending_todos.is_empty() && sup_state.exit_reason.is_none() {
-                sup_state.exit_reason = Some(ExitReason::TodoEmpty);
+        if Deadline::now() >= deadline {
+            return sup_state.into_outputs(ExitReason::Timeout);
+        }
+        let mut plan = ActionPlan::new(&todos)?;
+        for todo in &todos {
+            let tool_ref = tool_lookup.get(todo.action_called.as_str())
+                .ok_or_else(|| EngineError::SupervisorToolNotFound(todo.action_called.clone()))?;
+            if !config.subgraphs.contains_key(*tool_ref) {
+                return Err(EngineError::SupervisorSubgraphNotFound(tool_ref.to_string()));
             }
         }
 
+        let exit = plan.run(&todos, &tool_lookup, node_config, config, deadline, &mut sup_state).await;
+        sup_state.blocked = plan.blocked.iter().map(|&i| todos[i].action_id.clone()).collect();
+        sup_state.into_outputs(exit)
+    }
+}
+
+impl SupervisorState {
+    fn into_outputs(self, exit_reason: ExitReason) -> Result<HashMap<String, Value>, EngineError> {
         // Build final task_result
-        let success_count = sup_state.actions.iter()
+        let success_count = self.actions.iter()
             .filter(|a| a.status == ActionStatus::Success)
             .count() as u32;
-        let failed_count = sup_state.actions.iter()
+        let failed_count = self.actions.iter()
             .filter(|a| a.status == ActionStatus::Error)
             .count() as u32;
 
+        let blocked_count = self.blocked.len() as u32;
         let task_result = TaskResult {
             summary: format!(
                 "Completed {} actions ({} success, {} failed) in {} iterations",
-                sup_state.actions.len(),
+                self.actions.len(),
                 success_count,
                 failed_count,
-                sup_state.iteration
+                self.iteration
             ),
-            planner_usage: sup_state.planner_usage.clone(),
-            planner_timing_ms: sup_state.planner_timing_ms,
-            actions: sup_state.actions.clone(),
+            planner_usage: self.planner_usage,
+            planner_timing_ms: self.planner_timing_ms,
+            actions: self.actions,
+            blocked: self.blocked,
             stats: TaskStats {
-                total: sup_state.actions.len() as u32,
+                total: success_count + failed_count,
+                blocked: blocked_count,
                 success: success_count,
                 failed: failed_count,
-                iterations: sup_state.iteration,
-                token_usage: sup_state.total_usage.clone(),
+                iterations: self.iteration,
+                token_usage: self.total_usage.clone(),
             },
         };
 
         // Build outputs
         let mut outputs = HashMap::new();
         outputs.insert("task_result".to_string(), serde_json::to_value(&task_result)?);
-        outputs.insert("exit_reason".to_string(), serde_json::to_value(
-            sup_state.exit_reason.unwrap_or(ExitReason::Default)
-        )?);
+        outputs.insert("exit_reason".to_string(), serde_json::to_value(exit_reason)?);
 
         // Add _usage for main engine token tracking
         outputs.insert("_usage".to_string(), json!({
-            "input_tokens": sup_state.total_usage.input_tokens,
-            "output_tokens": sup_state.total_usage.output_tokens,
+            "input_tokens": self.total_usage.input_tokens,
+            "output_tokens": self.total_usage.output_tokens,
         }));
 
         // Add individual action results for downstream access
         // Include failed actions with error info so downstream nodes can inspect
-        for action in &sup_state.actions {
+        for action in &task_result.actions {
             let value = if let Some(ref action_outputs) = action.outputs {
                 action_outputs.clone()
             } else {
@@ -471,7 +392,7 @@ async fn call_planner(
 
     // Build final prompt with JSON schema hint
     let final_prompt = format!(
-        "{}\n\nRespond with a JSON object containing a \"todos\" array. Each todo should have: action_id, action_called, action_prerequest, action_detail, action_layer.",
+        "{}\n\nRespond with a JSON object containing a \"todos\" array. Each todo needs a unique string action_id, action_called matching a listed tool, and an object action_detail. Use action_prerequest for a prerequisite action ID, an array of IDs that must all succeed, or an empty string for none.",
         user_prompt
     );
 
@@ -526,131 +447,22 @@ fn parse_planner_response(content: &str) -> Result<Vec<TodoItem>, EngineError> {
                 .ok_or(EngineError::SupervisorPlannerFailed)
         })?;
 
-    // Handle both formats:
-    // 1. {"todos": [...]} - object with todos key
-    // 2. [...] - direct array
-    let todos_array = if parsed.is_array() {
-        // Direct array format
-        parsed.as_array().cloned().unwrap_or_default()
-    } else if let Some(todos) = parsed.get("todos").and_then(|v| v.as_array()) {
-        // Object with todos key
-        todos.clone()
-    } else {
-        return Err(EngineError::SupervisorPlannerFailed);
+    let items = match parsed {
+        Value::Array(_) => parsed,
+        Value::Object(mut obj) => obj.remove("todos").ok_or(EngineError::SupervisorPlannerFailed)?,
+        _ => return Err(EngineError::SupervisorPlannerFailed),
     };
-
-    let mut result = Vec::new();
-    for todo in todos_array {
-        if let Ok(item) = serde_json::from_value::<TodoItem>(todo.clone()) {
-            result.push(item);
-        }
-    }
-
-    Ok(result)
+    // Reject the entire plan if any entry is malformed. Silently dropping
+    // entries can turn an invalid plan into a different executable plan.
+    serde_json::from_value(items).map_err(|_| EngineError::SupervisorPlannerFailed)
 }
 
-
-
-/// Execute ready todos with retry logic
-async fn execute_ready_todos<'a>(
-    ready_todos: &[(usize, &'a TodoItem)],
-    tool_lookup: &HashMap<String, (String, Option<String>)>,
-    config: &ExecutionConfig,
-    sup_state: &mut SupervisorState,
-    completed_ids: &mut std::collections::HashSet<String>,
-    pending_todos: &mut Vec<(usize, &'a TodoItem)>,
-    max_retry: u32,
-) {
-    for (idx, todo) in ready_todos {
-        let short_id = generate_action_short_id(sup_state.actions.len());
-
-        let (tool_ref, _) = tool_lookup.get(&todo.action_called)
-            .map(|(r, d)| (r.clone(), d.clone()))
-            .unwrap_or_default();
-
-        // Execute with retry
-        let mut last_error = None;
-        let mut retry_count = 0u32;
-        let mut final_result = None;
-        let exec_start = Instant::now();
-
-        for attempt in 0..=max_retry {
-            if attempt > 0 {
-                tracing::info!(
-                    tool = %todo.action_called,
-                    attempt = attempt,
-                    max_retry = max_retry,
-                    "Retrying tool execution"
-                );
-                tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
-            }
-
-            match execute_subgraph(todo, &tool_ref, config).await {
-                Ok(result) => {
-                    final_result = Some(result);
-                    retry_count = attempt;
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        tool = %todo.action_called,
-                        attempt = attempt,
-                        error = %e,
-                        "Tool execution failed"
-                    );
-                    last_error = Some(e);
-                    retry_count = attempt;
-                }
-            }
-        }
-
-        let timing_ms = exec_start.elapsed().as_millis() as u64;
-
-        let action = if let Some(subgraph_result) = final_result {
-            let result_str = serde_json::to_string(&subgraph_result.outputs).unwrap_or_default();
-            sup_state.total_result_length += result_str.len() as u64;
-            sup_state.total_usage.add(&subgraph_result.usage);
-
-            ActionExecution {
-                short_id: short_id.clone(),
-                action_id: todo.action_id.clone(),
-                iteration: sup_state.iteration,
-                tool_name: todo.action_called.clone(),
-                tool_ref,
-                inputs: todo.action_detail.clone(),
-                outputs: Some(subgraph_result.outputs),
-                usage: subgraph_result.usage,
-                subgraph_executions: subgraph_result.executions,
-                status: ActionStatus::Success,
-                error: None,
-                retry_count,
-                timing_ms,
-            }
-        } else {
-            sup_state.tool_failure_count += 1;
-            let error_msg = last_error.map(|e| e.to_string()).unwrap_or_default();
-
-            ActionExecution {
-                short_id: short_id.clone(),
-                action_id: todo.action_id.clone(),
-                iteration: sup_state.iteration,
-                tool_name: todo.action_called.clone(),
-                tool_ref,
-                inputs: todo.action_detail.clone(),
-                outputs: None,
-                usage: SupervisorTokenUsage::default(),
-                subgraph_executions: Vec::new(),
-                status: ActionStatus::Error,
-                error: Some(error_msg),
-                retry_count,
-                timing_ms,
-            }
-        };
-
-        sup_state.actions.push(action);
-        completed_ids.insert(todo.action_id.clone());
-        pending_todos.retain(|(i, _)| i != idx);
-    }
+fn parse_prerequisites<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match StringOrArray::deserialize(d)? {
+        StringOrArray::Single(id) if id.is_empty() => Vec::new(),
+        StringOrArray::Single(id) => vec![id],
+        StringOrArray::Multiple(ids) => ids,
+    })
 }
 
 /// Generate action short_id like "a", "b", ..., "z", "aa", "ab", ...
@@ -667,11 +479,9 @@ fn generate_action_short_id(index: usize) -> String {
     result
 }
 
-/// Execute a subgraph (ToolBox) with the given input
-/// Result of subgraph execution
+/// Preserve the trace even if the subgraph returned a partial result.
 struct SubgraphResult {
-    /// Final outputs from the last node
-    outputs: Value,
+    outputs: Result<Value, String>,
     /// Total token usage across all nodes
     usage: SupervisorTokenUsage,
     /// Execution details for each node
@@ -705,6 +515,29 @@ async fn execute_subgraph(
 
     // Delegate to shared subgraph runner
     let result = super::subgraph_runner::execute(subgraph, input, config).await?;
+    // These are completed runs. Retrying them could repeat side effects of
+    // earlier nodes. Keep their execution records and usage for inspection.
+    let outputs = if result.executions.is_empty() || result.executions.len() != subgraph.nodes.len() {
+        Err(format!(
+            "Supervisor tool '{}' executed {} of {} subgraph nodes",
+            todo.action_called, result.executions.len(), subgraph.nodes.len()
+        ))
+    } else if let Some(failed) = result.executions.iter().find(|e| {
+        e.outputs.get("_error") == Some(&Value::Bool(true))
+            && !subgraph.nodes.iter().any(|n| n.id == e.node_id && n.node_type == NodeType::Start)
+    }) {
+        Err(format!(
+            "Supervisor tool '{}' failed at node '{}': {}",
+            todo.action_called, failed.node_id,
+            failed.outputs.get("_error_message").and_then(Value::as_str).unwrap_or("tool error")
+        ))
+    } else if subgraph.nodes.iter().any(|n| n.node_type == NodeType::Response) {
+        Ok(result.outputs)
+    } else {
+        // Older ToolBoxes (including TaskPlanner.yaml) end in a generate
+        // node. The shared runner currently returns the first output here.
+        Ok(result.executions.last().unwrap().outputs.clone())
+    };
 
     tracing::debug!(
         subgraph = %subgraph_ref,
@@ -715,7 +548,7 @@ async fn execute_subgraph(
     );
 
     Ok(SubgraphResult {
-        outputs: result.outputs,
+        outputs,
         usage: result.usage,
         executions: result.executions,
     })
@@ -792,3 +625,6 @@ mod tests {
         assert!(desc.contains("Search the web"));
     }
 }
+
+#[cfg(test)]
+mod scheduling_tests;
