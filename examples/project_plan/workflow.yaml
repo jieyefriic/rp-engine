@@ -1,0 +1,19 @@
+name: project_plan
+nodes:
+  - {id: start, type: start}
+  - id: parse
+    type: project_manifest
+    config:
+      variables: {text: start.project_json}
+  - id: schedule
+    type: critical_path
+    config:
+      variables: {manifest: parse.manifest}
+  - id: response
+    type: response
+    config:
+      output: {report: schedule.report}
+edges:
+  - {from: start, to: parse}
+  - {from: parse, to: schedule}
+  - {from: schedule, to: response}
