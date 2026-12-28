@@ -95,6 +95,19 @@ async fn main() -> anyhow::Result<()> {
 
 More runnable examples live under [`examples/`](examples/).
 
+## Resume a batch and review uncertain rows
+
+`rp-batch` runs a JSONL dataset through one YAML workflow and journals progress
+by record ID. Review individual checkpoints while the rest of the batch continues.
+Run the [offline quiz example](examples/batch_review/grade.yaml) with cached dependencies.
+
+```sh
+cargo run --offline --example batch_review
+```
+
+The example pauses on an ambiguous mark, resumes with a simulated teacher decision
+and prints the final scores. See the [CLI, Rust API and recovery guide](docs/BATCH.md).
+
 ## Compare workflow versions
 
 Use `rp-eval` to decide whether a candidate workflow can replace a baseline on a

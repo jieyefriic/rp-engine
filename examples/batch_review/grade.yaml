@@ -1,0 +1,58 @@
+version: "1.0"
+name: quiz_review
+input:
+  fields:
+    - {name: answers, type: array, required: true}
+nodes:
+  - {id: start, type: start}
+  - id: grade
+    type: transform
+    config:
+      variables: {answers: start.answers}
+      script: |
+        let key = ["A", "C", "B"];
+        if type_of(answers) != "array" || answers.len() != key.len() {
+          throw "expected three answers";
+        }
+        let points = 0;
+        let uncertain = [];
+        for i in 0..key.len() {
+          let choice = answers[i];
+          if !["A", "B", "C", "D"].contains(choice) {
+            uncertain.push(#{ question: i + 1, submitted: choice, expected: key[i] });
+          } else if choice == key[i] {
+            points += 1;
+          }
+        }
+        #{ points: points, uncertain: uncertain, needs_review: uncertain.len() > 0 }
+  - id: automatic
+    type: response
+    config:
+      output: {id: start.id, score: grade.points, reviewed: grade.needs_review}
+  - id: teacher
+    type: checkpoint
+    config:
+      output: {provisional: grade.points, questions: grade.uncertain}
+  - id: finalize
+    type: transform
+    config:
+      variables:
+        decision: start.reviews.teacher
+        points: grade.points
+        questions: grade.uncertain
+      script: |
+        let extra = decision.additional_points;
+        if type_of(extra) != "i64" || extra < 0 || extra > questions.len() {
+          throw "award at most one point per unresolved answer";
+        }
+        #{ score: points + extra }
+  - id: reviewed
+    type: response
+    config:
+      output: {id: start.id, score: finalize.score, reviewed: grade.needs_review}
+edges:
+  - {from: start, to: grade}
+  - {from: grade, to: automatic, condition: "grade.needs_review == false"}
+  - {from: grade, to: teacher, condition: "grade.needs_review == true"}
+  - {from: teacher, to: finalize}
+  - {from: finalize, to: reviewed}

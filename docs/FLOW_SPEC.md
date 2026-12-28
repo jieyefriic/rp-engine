@@ -893,6 +893,10 @@ Pauses workflow execution and returns serialized state for later resumption.
       question: "analyze.clarification_question"
 ```
 
+[Resumable batch execution](BATCH.md) gives each JSONL record an independent
+checkpoint queue. With `rp-batch`, consume a decision at `input.reviews.ask_user`
+for the node above. The batch runner supplies the `reviews` map on acknowledgement.
+
 The engine returns `ExecutionStatus::Paused` with a `CheckpointState`.
 Resume with `engine.resume(workflow_name, checkpoint_state, "ask_user", new_input)`.
 
