@@ -38,6 +38,7 @@ pub mod schema;
 pub mod state;
 pub mod expression;
 pub mod engine;
+pub mod batch;
 pub mod nodes;
 pub mod providers;
 

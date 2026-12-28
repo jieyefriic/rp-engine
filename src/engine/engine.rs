@@ -378,7 +378,9 @@ impl Engine {
             Some(super::source_snapshot::redacted_yaml(yaml)?)
         };
 
-        let mut result = self.run_prepared_internal(&workflow, input, stream_handler).await?;
+        let mut result = self
+            .run_prepared_internal(&workflow, input, stream_handler, None)
+            .await?;
         result.source_yaml = source_yaml;
         Ok(result)
     }
@@ -389,7 +391,20 @@ impl Engine {
         workflow: &PreparedWorkflow,
         input: Value,
     ) -> Result<ExecutionResult, EngineError> {
-        self.run_prepared_internal(workflow, input, None).await
+        self.run_prepared_internal(workflow, input, None, None)
+            .await
+    }
+
+    /// Resume a checkpoint on the same prepared workflow without a directory
+    /// lookup. The caller must bind the snapshot to the original workflow.
+    pub async fn resume_prepared(
+        &self,
+        workflow: &PreparedWorkflow,
+        checkpoint: ResumeParams,
+        input: Value,
+    ) -> Result<ExecutionResult, EngineError> {
+        self.run_prepared_internal(workflow, input, None, Some(checkpoint))
+            .await
     }
 
     async fn run_prepared_internal(
@@ -397,6 +412,7 @@ impl Engine {
         workflow: &PreparedWorkflow,
         input: Value,
         stream_handler: Option<Arc<dyn super::StreamHandler>>,
+        checkpoint: Option<ResumeParams>,
     ) -> Result<ExecutionResult, EngineError> {
         // Convert input to HashMap
         let input_map = match input {
@@ -449,7 +465,7 @@ impl Engine {
             config.providers.register(id, provider);
         }
 
-        execute_workflow(workflow, input_map, config, None).await
+        execute_workflow(workflow, input_map, config, checkpoint).await
     }
 
     /// Check if a workflow exists
